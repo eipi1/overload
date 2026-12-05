@@ -6,7 +6,6 @@ use cluster_executor::stop_request_by_job_id;
 use cluster_mode::InstanceMode::Primary;
 use cluster_mode::{Cluster, RestClusterNode, RestClusterNodeId};
 use httpmock::Mock;
-use more_asserts::assert_ge;
 use rust_cloud_discovery::{Port, ServiceInstance};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -279,16 +278,6 @@ fn combined_stats(secondaries: &[&SecondaryHandle]) -> SecondaryStats {
         total.connections_broken += stats.connections_broken;
     }
     total
-}
-
-fn assert_in_range<T>(value: T, min: T, max: T, what: &str)
-where
-    T: PartialOrd + std::fmt::Display,
-{
-    assert!(
-        min <= value && value <= max,
-        "{what}: {value} not in {min}..={max}"
-    );
 }
 
 fn assert_all_connections_idle(stats: &SecondaryStats, name: &str) {
@@ -808,16 +797,6 @@ async fn fair_split() {
     );
 }
 
-async fn collect_hit_counts(mock: &Mock<'_>, duration: u32) -> Vec<usize> {
-    let mut hit_counts = vec![];
-    for _ in 1..=duration {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let hits = mock.hits_async().await;
-        hit_counts.push(hits);
-    }
-    hit_counts
-}
-
 /// Split `total` across `parts`, giving the remainder to the first parts.
 ///
 /// The result is sorted because the caller cannot know which part received the
@@ -863,6 +842,19 @@ impl SecondSample {
     }
 }
 
+/// Take a single snapshot of the target, the proxy and every secondary.
+async fn take_sample(
+    mock: &Mock<'_>,
+    secondaries: &[&SecondaryHandle],
+    proxy: Option<&TcpProxy>,
+) -> SecondSample {
+    SecondSample {
+        total_hits: mock.hits_async().await,
+        secondary_stats: secondaries.iter().map(|s| s.read_stats()).collect(),
+        proxy_stats: proxy.map(TcpProxy::stats),
+    }
+}
+
 /// Sample the target and every secondary once per second for `duration` seconds.
 ///
 /// Per-second deltas must be derived from consecutive samples so that the test
@@ -876,13 +868,176 @@ async fn collect_second_samples(
     let mut samples = Vec::with_capacity(duration as usize);
     for _ in 1..=duration {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        samples.push(SecondSample {
-            total_hits: mock.hits_async().await,
-            secondary_stats: secondaries.iter().map(|s| s.read_stats()).collect(),
-            proxy_stats: proxy.map(TcpProxy::stats),
-        });
+        samples.push(take_sample(mock, secondaries, proxy).await);
     }
     samples
+}
+
+/// One second of progress, with counters already converted to deltas.
+#[derive(Debug, Clone)]
+struct ProxyDelta {
+    accepted: u64,
+    forwarded: u64,
+    failed: u64,
+    rejected: u64,
+    accept_errors: u64,
+    active: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SecondDelta {
+    /// 1-based second number.
+    second: usize,
+    /// New hits observed at the target during this second.
+    hits: usize,
+    /// New requests reported by each secondary during this second.
+    requests: Vec<u64>,
+    created: Vec<u64>,
+    /// Cumulative created connections per secondary at this sample.
+    created_cumulative: Vec<u64>,
+    attempt: Vec<u64>,
+    dropped: Vec<u64>,
+    broken: Vec<u64>,
+    /// Pool sizes per secondary, sorted (the remainder assignment is unknown).
+    pool_sizes: Vec<u64>,
+    idle: Vec<f64>,
+    busy: Vec<f64>,
+    proxy: Option<ProxyDelta>,
+}
+
+impl SecondDelta {
+    fn attempt_total(&self) -> u64 {
+        self.attempt.iter().sum()
+    }
+
+    fn broken_total(&self) -> u64 {
+        self.broken.iter().sum()
+    }
+
+    fn dropped_total(&self) -> u64 {
+        self.dropped.iter().sum()
+    }
+
+    fn proxy(&self) -> &ProxyDelta {
+        self.proxy
+            .as_ref()
+            .expect("sample should contain proxy stats")
+    }
+}
+
+/// Convert cumulative per-second samples into per-second deltas.
+fn second_deltas(samples: &[SecondSample]) -> Vec<SecondDelta> {
+    let parts = samples
+        .first()
+        .map_or(0, |sample| sample.secondary_stats.len());
+    let mut previous_hits = 0usize;
+    let mut previous_requests = vec![0u64; parts];
+    let mut previous_created = vec![0u64; parts];
+    let mut previous_attempt = vec![0u64; parts];
+    let mut previous_dropped = vec![0u64; parts];
+    let mut previous_broken = vec![0u64; parts];
+    let mut previous_proxy = ProxyStats::default();
+
+    let mut deltas_out = Vec::with_capacity(samples.len());
+    for (index, sample) in samples.iter().enumerate() {
+        let requests = sample.secondary_requests();
+        let created: Vec<u64> = sample
+            .secondary_stats
+            .iter()
+            .map(|stats| stats.connections_created)
+            .collect();
+        let attempt: Vec<u64> = sample
+            .secondary_stats
+            .iter()
+            .map(|stats| stats.connections_attempt)
+            .collect();
+        let dropped: Vec<u64> = sample
+            .secondary_stats
+            .iter()
+            .map(|stats| stats.connections_dropped)
+            .collect();
+        let broken: Vec<u64> = sample
+            .secondary_stats
+            .iter()
+            .map(|stats| stats.connections_broken)
+            .collect();
+        let mut pool_sizes: Vec<u64> = sample
+            .secondary_stats
+            .iter()
+            .map(|stats| stats.pool_size as u64)
+            .collect();
+        pool_sizes.sort_unstable();
+        let idle = sample
+            .secondary_stats
+            .iter()
+            .map(|stats| stats.connections_idle)
+            .collect();
+        let busy = sample
+            .secondary_stats
+            .iter()
+            .map(|stats| stats.connections_busy)
+            .collect();
+        let proxy = sample.proxy_stats.map(|current| ProxyDelta {
+            accepted: current.accepted - previous_proxy.accepted,
+            forwarded: current.forwarded - previous_proxy.forwarded,
+            failed: current.failed - previous_proxy.failed,
+            rejected: current.rejected - previous_proxy.rejected,
+            accept_errors: current.accept_errors - previous_proxy.accept_errors,
+            active: current.active,
+        });
+
+        deltas_out.push(SecondDelta {
+            second: index + 1,
+            hits: sample.total_hits - previous_hits,
+            requests: deltas(&requests, &previous_requests),
+            created: deltas(&created, &previous_created),
+            created_cumulative: created.clone(),
+            attempt: deltas(&attempt, &previous_attempt),
+            dropped: deltas(&dropped, &previous_dropped),
+            broken: deltas(&broken, &previous_broken),
+            pool_sizes,
+            idle,
+            busy,
+            proxy,
+        });
+
+        previous_hits = sample.total_hits;
+        previous_requests = requests;
+        previous_created = created;
+        previous_attempt = attempt;
+        previous_dropped = dropped;
+        previous_broken = broken;
+        if let Some(proxy) = sample.proxy_stats {
+            previous_proxy = proxy;
+        }
+    }
+    deltas_out
+}
+
+/// Assert one second of proxy counters.
+///
+/// `accepted` and `forwarded` are deltas for the second; `active` is the
+/// absolute number of forwarded connections still open at the end of it.
+fn assert_proxy_second(delta: &SecondDelta, accepted: u64, forwarded: u64, active: u64) {
+    let proxy = delta.proxy();
+    assert_eq!(
+        proxy.accepted, accepted,
+        "second {} proxy accepted",
+        delta.second
+    );
+    assert_eq!(
+        proxy.forwarded, forwarded,
+        "second {} proxy forwarded",
+        delta.second
+    );
+    assert_eq!(proxy.failed, 0, "second {} proxy failed", delta.second);
+    assert_eq!(proxy.rejected, 0, "second {} proxy rejected", delta.second);
+    assert_eq!(
+        proxy.accept_errors, 0,
+        "second {} proxy accept errors",
+        delta.second
+    );
+    assert_eq!(proxy.active, active, "second {} proxy active", delta.second);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -900,35 +1055,151 @@ async fn lost_secondary() {
     let (request, _job_id) =
         make_request_with_connections(mock_server.port(), duration, qps as u32, Some(connections));
 
-    let executor = async {
-        // put join in async block otherwise join will wait for both futures to complete
-        let (_, _) = tokio::join!(handle_request(request, cluster), async {
-            tokio::time::sleep(Duration::from_millis(2500)).await;
-            sec1.kill();
-        });
-    };
+    let handle = tokio::spawn(handle_request(request, cluster));
 
-    let (_, hit_res) = tokio::join!(executor, collect_hit_counts(&mock, duration));
+    let mut samples = Vec::with_capacity(duration as usize);
+    for second in 1..=duration {
+        if second == 3 {
+            // Kill the first secondary halfway through the third second.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            sec1.kill();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        samples.push(take_sample(&mock, &[&sec1, &sec2, &sec3], None).await);
+    }
+    handle.await.unwrap();
     tokio::time::sleep(METRICS_SETTLE_DELAY).await;
 
-    assert_eq!(hit_res[0..=1], [qps, qps * 2]);
-    let request_in_lost_second = qps * 2 + ((qps / 3) * 2);
-    assert_ge!(hit_res[2], request_in_lost_second);
-    let less_req_due_to_dead_secondary = (qps * 3) - request_in_lost_second;
-    println!(
-        "less_req_due_to_dead_secondary: {}, original expectation: {}, actual request: {} ",
-        less_req_due_to_dead_secondary,
-        qps * 3,
-        request_in_lost_second
-    );
-    assert_eq!(
-        hit_res[3..],
-        [
-            qps * 4 - less_req_due_to_dead_secondary,
-            qps * 5 - less_req_due_to_dead_secondary,
-            qps * 6 - less_req_due_to_dead_secondary
-        ]
-    );
+    let secondaries = [&sec1, &sec2, &sec3];
+    let deltas = second_deltas(&samples);
+    let expected_split = split_evenly(qps, secondaries.len());
+    let survivor_split = split_evenly(qps, 2);
+    let per_secondary_share = (qps / secondaries.len()) as u64;
+
+    for delta in &deltas {
+        let mut requests = delta.requests.clone();
+        requests.sort_unstable();
+        let mut created = delta.created.clone();
+        created.sort_unstable();
+        let mut attempt = delta.attempt.clone();
+        attempt.sort_unstable();
+
+        println!(
+            "lost_secondary - second {}: hits = {}, requests = {:?}, created = {:?}, pool = {:?}, broken = {:?}",
+            delta.second, delta.hits, delta.requests, delta.created, delta.pool_sizes, delta.broken
+        );
+
+        match delta.second {
+            1..=3 => {
+                assert_eq!(
+                    delta.hits, qps,
+                    "second {} should receive exactly {} hits while all secondaries are alive",
+                    delta.second, qps
+                );
+                assert_eq!(
+                    requests, expected_split,
+                    "second {} should split the load as {:?}",
+                    delta.second, expected_split
+                );
+            }
+            4 => {
+                // The lost secondary's share is missing for this second: its
+                // sender is gone, but the survivors have not scaled up yet.
+                assert_eq!(
+                    delta.hits,
+                    qps - qps / secondaries.len(),
+                    "second 4 should only receive the survivors' share"
+                );
+                assert_eq!(
+                    delta.requests[0], 0,
+                    "the lost secondary must not send anything in second 4"
+                );
+                let mut survivors = delta.requests[1..].to_vec();
+                survivors.sort_unstable();
+                assert_eq!(
+                    survivors,
+                    vec![per_secondary_share; 2],
+                    "survivors should each send their original share in second 4"
+                );
+            }
+            5 | 6 => {
+                assert_eq!(
+                    delta.hits, qps,
+                    "second {} should recover to the full rate after scaling",
+                    delta.second
+                );
+                assert_eq!(
+                    delta.requests[0], 0,
+                    "the lost secondary must stay silent in second {}",
+                    delta.second
+                );
+                let mut survivors = delta.requests[1..].to_vec();
+                survivors.sort_unstable();
+                assert_eq!(
+                    survivors, survivor_split,
+                    "second {} should split the load across the two survivors as {:?}",
+                    delta.second, survivor_split
+                );
+            }
+            other => panic!("unexpected second {other}"),
+        }
+
+        let expected_pool = if delta.second <= 4 {
+            vec![2u64; secondaries.len()]
+        } else {
+            vec![2, 3, 3]
+        };
+        assert_eq!(
+            delta.pool_sizes, expected_pool,
+            "second {} pool sizes should be {:?}",
+            delta.second, expected_pool
+        );
+
+        let expected_created = match delta.second {
+            1 => vec![2u64; secondaries.len()],
+            5 => vec![0, 1, 1],
+            _ => vec![0u64; secondaries.len()],
+        };
+        assert_eq!(
+            created, expected_created,
+            "second {} should create {:?} connections",
+            delta.second, expected_created
+        );
+        assert_eq!(
+            attempt, expected_created,
+            "second {} should attempt {:?} connections",
+            delta.second, expected_created
+        );
+        assert_eq!(
+            delta.dropped_total(),
+            0,
+            "second {} dropped connections",
+            delta.second
+        );
+        assert_eq!(
+            delta.broken_total(),
+            0,
+            "second {} broken connections",
+            delta.second
+        );
+        for (index, ((idle, busy), created)) in delta
+            .idle
+            .iter()
+            .zip(&delta.busy)
+            .zip(&delta.created_cumulative)
+            .enumerate()
+        {
+            assert_eq!(
+                idle + busy,
+                *created as f64,
+                "sec{} second {} idle + busy should match created",
+                index + 1,
+                delta.second
+            );
+        }
+    }
 
     let total_hits = mock.hits_async().await;
     let stats1 = sec1.read_stats();
@@ -940,38 +1211,45 @@ async fn lost_secondary() {
         total_hits, stats1, stats2, stats3
     );
 
-    // Target still receives about the full total (6s * 9 qps = ~54)
-    assert_in_range(total_hits, 45, 60, "total hits");
-
-    // The dead secondary sent only a small share
-    assert!(
-        stats1.request_count < 15,
-        "killed secondary sent too many requests: {}",
-        stats1.request_count
-    );
-    // sec1 had created 2 connections before being killed
+    // Exactly one second's share of the killed secondary is missing.
+    let lost_share = qps / secondaries.len();
     assert_eq!(
-        stats1.connections_created, 2,
-        "killed secondary should have created 2 connections"
-    );
-    assert_eq!(
-        stats1.pool_size, 2.0,
-        "killed secondary pool size should have been 2.0"
+        total_hits,
+        qps * duration as usize - lost_share,
+        "total hits"
     );
 
-    // Survivors scaled up from 2 to 3 connections and each sent clearly
-    // more than a third of the requests.
+    // The dead secondary sent its three full seconds before being killed.
+    assert_eq!(
+        stats1.request_count,
+        3 * per_secondary_share,
+        "killed secondary request count"
+    );
+    assert_pool(&stats1, "killed secondary", 2.0, 2);
+
+    // Survivors scaled up from 2 to 3 connections and split the full rate
+    // between them; the remainder lands on one of them for both seconds.
+    let mut survivor_requests = [stats2.request_count, stats3.request_count];
+    survivor_requests.sort_unstable();
+    assert_eq!(
+        survivor_requests,
+        [
+            4 * per_secondary_share + 2 * survivor_split[0],
+            4 * per_secondary_share + 2 * survivor_split[1],
+        ],
+        "survivor request counts"
+    );
     for (name, stats) in [("survivor 2", &stats2), ("survivor 3", &stats3)] {
-        assert!(
-            stats.request_count > 18,
-            "{name} sent too few requests: {}",
-            stats.request_count
-        );
-        assert_eq!(
-            stats.pool_size, 3.0,
-            "{name} pool size should have scaled to 3.0"
-        );
-        assert_eq!(stats.connections_created, 3, "{name} connection count");
+        assert_pool(stats, name, 3.0, 3);
+    }
+
+    for (name, stats) in [
+        ("killed secondary", &stats1),
+        ("survivor 2", &stats2),
+        ("survivor 3", &stats3),
+    ] {
+        assert_eq!(stats.connections_dropped, 0, "{name} dropped connections");
+        assert_eq!(stats.connections_broken, 0, "{name} broken connections");
     }
 
     let surviving_connections = stats2.connections_created + stats3.connections_created;
@@ -990,46 +1268,126 @@ async fn stopped_job() {
     let (sec1, p1) = spawn_secondary();
     let (sec2, p2) = spawn_secondary();
 
-    let (request, job_id) = make_request_with_connections(mock_server.port(), 30, 4, Some(4));
+    let (duration, qps, connections) = (30u32, 4usize, 4u32);
+    let (request, job_id) =
+        make_request_with_connections(mock_server.port(), duration, qps as u32, Some(connections));
 
     let cluster = ready_cluster(&[p1, p2]).await;
 
     let handle = tokio::spawn(handle_request(request, cluster));
 
-    // Check hit count matches expectation every second:
-    // Second 1
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let hits1 = mock.hits_async().await;
-    println!("stopped_job - second 1: hits = {}", hits1);
-    assert_in_range(hits1, 2, 6, "stopped_job second 1");
+    // Request the stop partway through the third second, while the job is
+    // still supposed to be running.
+    let stop_job_id = job_id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        stop_request_by_job_id(&stop_job_id).await;
+    });
 
-    // Second 2
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let hits2 = mock.hits_async().await;
-    println!("stopped_job - second 2: hits = {}", hits2);
-    assert_in_range(hits2, 5, 11, "stopped_job second 2");
+    // The primary checks the stop flag every five cycles, so the job keeps
+    // running for five full seconds and then goes silent.
+    let secondaries = [&sec1, &sec2];
+    let samples = collect_second_samples(&mock, &secondaries, None, 6).await;
+    let deltas = second_deltas(&samples);
+    let expected_split = split_evenly(qps, secondaries.len());
+    let expected_pool = vec![2u64; secondaries.len()];
 
-    // Stop the job a few seconds in (at 2.5s)
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    stop_request_by_job_id(&job_id).await;
+    for delta in &deltas {
+        let mut requests = delta.requests.clone();
+        requests.sort_unstable();
+        let mut created = delta.created.clone();
+        created.sort_unstable();
+        let mut attempt = delta.attempt.clone();
+        attempt.sort_unstable();
 
-    // Primary returns well before the planned duration (30s)
-    let res = tokio::time::timeout(Duration::from_secs(10), handle).await;
+        println!(
+            "stopped_job - second {}: hits = {}, requests = {:?}, created = {:?}, pool = {:?}",
+            delta.second, delta.hits, delta.requests, delta.created, delta.pool_sizes
+        );
+
+        let running = delta.second <= 5;
+        let expected_hits = if running { qps } else { 0 };
+        let expected_requests = if running {
+            expected_split.clone()
+        } else {
+            vec![0u64; secondaries.len()]
+        };
+        let expected_created = if delta.second == 1 {
+            vec![2u64; secondaries.len()]
+        } else {
+            vec![0u64; secondaries.len()]
+        };
+
+        assert_eq!(
+            delta.hits, expected_hits,
+            "second {} should receive {} hits",
+            delta.second, expected_hits
+        );
+        assert_eq!(
+            requests, expected_requests,
+            "second {} should split the load as {:?}",
+            delta.second, expected_requests
+        );
+        assert_eq!(
+            delta.pool_sizes, expected_pool,
+            "second {} pool sizes should stay {:?}",
+            delta.second, expected_pool
+        );
+        assert_eq!(
+            created, expected_created,
+            "second {} should create {:?} connections",
+            delta.second, expected_created
+        );
+        assert_eq!(
+            attempt, expected_created,
+            "second {} should attempt {:?} connections",
+            delta.second, expected_created
+        );
+        assert_eq!(
+            delta.dropped_total(),
+            0,
+            "second {} dropped connections",
+            delta.second
+        );
+        assert_eq!(
+            delta.broken_total(),
+            0,
+            "second {} broken connections",
+            delta.second
+        );
+        for (index, ((idle, busy), created)) in delta
+            .idle
+            .iter()
+            .zip(&delta.busy)
+            .zip(&delta.created_cumulative)
+            .enumerate()
+        {
+            assert_eq!(
+                idle + busy,
+                *created as f64,
+                "sec{} second {} idle + busy should match created",
+                index + 1,
+                delta.second
+            );
+        }
+    }
+
+    // The primary returns well before the planned duration (30s).
+    let res = tokio::time::timeout(Duration::from_secs(5), handle).await;
     assert!(
         res.is_ok(),
         "handle_request did not finish within timeout after stop"
     );
+    res.unwrap().unwrap();
 
     let hits_at_finish = mock.hits_async().await;
-    // Some requests were sent before the stop, but well short of 30s * 4 = 120
-    assert!(hits_at_finish > 0, "no requests sent before stop");
-    assert!(
-        hits_at_finish < 60,
-        "too many requests sent despite stop: {}",
-        hits_at_finish
+    assert_eq!(
+        hits_at_finish,
+        5 * qps,
+        "the job should stop after five full cycles"
     );
 
-    // Nothing more reaches the target after the primary finishes
+    // Nothing more reaches the target after the primary finishes.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let hits_after = mock.hits_async().await;
     assert_eq!(
@@ -1044,8 +1402,14 @@ async fn stopped_job() {
     println!("stopped_job - sec1: {:?}, sec2: {:?}", stats1, stats2);
 
     for (name, stats) in [("sec1", &stats1), ("sec2", &stats2)] {
+        assert_eq!(
+            stats.request_count,
+            5 * (qps / secondaries.len()) as u64,
+            "{name} request count"
+        );
         assert_pool(stats, name, 2.0, 2);
         assert_eq!(stats.connections_dropped, 0, "{name} dropped connections");
+        assert_eq!(stats.connections_broken, 0, "{name} broken connections");
     }
 }
 
@@ -1066,8 +1430,86 @@ async fn fair_split_elastic() {
 
     let handle = tokio::spawn(handle_request(request, cluster));
 
-    let hit_counts = collect_hit_counts(&mock, duration).await;
-    assert_eq!(&hit_counts, &[10, 20, 30, 40]);
+    let secondaries = [&sec1, &sec2, &sec3];
+    let samples = collect_second_samples(&mock, &secondaries, None, duration).await;
+    let deltas = second_deltas(&samples);
+    let expected_split = split_evenly(qps as usize, secondaries.len());
+
+    for delta in &deltas {
+        let mut requests = delta.requests.clone();
+        requests.sort_unstable();
+        let mut created = delta.created.clone();
+        created.sort_unstable();
+        let mut attempt = delta.attempt.clone();
+        attempt.sort_unstable();
+        let expected_created = if delta.second == 1 {
+            expected_split.clone()
+        } else {
+            vec![0u64; secondaries.len()]
+        };
+
+        println!(
+            "fair_split_elastic - second {}: hits = {}, requests = {:?}, created = {:?}, pool = {:?}",
+            delta.second, delta.hits, delta.requests, delta.created, delta.pool_sizes
+        );
+
+        assert_eq!(
+            delta.hits, qps as usize,
+            "second {} should receive exactly {} hits",
+            delta.second, qps
+        );
+        assert_eq!(
+            requests, expected_split,
+            "second {} should split the load as {:?}",
+            delta.second, expected_split
+        );
+        // Elastic pools have no fixed size.
+        assert_eq!(
+            delta.pool_sizes,
+            vec![0u64; secondaries.len()],
+            "second {} elastic pool size should stay 0",
+            delta.second
+        );
+        // Elastic pools open one connection per first-cycle request, then reuse
+        // them for the rest of the run.
+        assert_eq!(
+            created, expected_created,
+            "second {} should create {:?} connections",
+            delta.second, expected_created
+        );
+        assert_eq!(
+            attempt, expected_created,
+            "second {} should attempt {:?} connections",
+            delta.second, expected_created
+        );
+        assert_eq!(
+            delta.dropped_total(),
+            0,
+            "second {} dropped connections",
+            delta.second
+        );
+        assert_eq!(
+            delta.broken_total(),
+            0,
+            "second {} broken connections",
+            delta.second
+        );
+        for (index, ((idle, busy), created)) in delta
+            .idle
+            .iter()
+            .zip(&delta.busy)
+            .zip(&delta.created_cumulative)
+            .enumerate()
+        {
+            assert_eq!(
+                idle + busy,
+                *created as f64,
+                "sec{} second {} idle + busy should match created",
+                index + 1,
+                delta.second
+            );
+        }
+    }
 
     handle.await.unwrap();
     tokio::time::sleep(METRICS_SETTLE_DELAY).await;
@@ -1082,7 +1524,7 @@ async fn fair_split_elastic() {
         total_hits, stats1, stats2, stats3
     );
 
-    assert_in_range(total_hits, 35, 45, "total hits");
+    assert_eq!(total_hits, (duration * qps) as usize, "total hits");
 
     for (name, stats) in [("sec1", &stats1), ("sec2", &stats2), ("sec3", &stats3)] {
         // In elastic mode, pool_size remains 0 (unbounded/elastic).
@@ -1124,28 +1566,174 @@ async fn target_down_and_recovery() {
 
     let handle = tokio::spawn(handle_request(request, cluster));
 
-    // Phase 1: Normal operation (0–2s)
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let hits_at_2s = mock.hits_async().await;
-    println!("target_down_and_recovery - hits at 2s: {}", hits_at_2s);
+    // Sample once per second while driving the outage schedule:
+    // 0–2s up, 2–4s down, 4–8s up.
+    let secondaries = [&sec1, &sec2];
+    let mut samples = Vec::with_capacity(duration as usize);
+    for second in 1..=duration {
+        match second {
+            3 => proxy.close(),
+            5 => proxy.open(),
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        samples.push(take_sample(&mock, &secondaries, Some(&proxy)).await);
+    }
+    let deltas = second_deltas(&samples);
+    let expected_split = split_evenly(qps as usize, secondaries.len());
+    let per_secondary_share = (qps / secondaries.len() as u32) as u64;
+    let expected_pool = vec![2u64; secondaries.len()];
+    let initial_connections =
+        vec![(connections / secondaries.len() as u32) as u64; secondaries.len()];
+    let refill_connections = vec![2u64; secondaries.len()];
+    let no_connections = vec![0u64; secondaries.len()];
 
-    // Phase 2: Take down the target (2–4s)
-    proxy.close();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let hits_at_4s = mock.hits_async().await;
-    println!(
-        "target_down_and_recovery - hits at 4s (down): {}",
-        hits_at_4s
-    );
+    for delta in &deltas {
+        let mut requests = delta.requests.clone();
+        requests.sort_unstable();
+        let mut created = delta.created.clone();
+        created.sort_unstable();
+        let mut attempt = delta.attempt.clone();
+        attempt.sort_unstable();
+        let mut dropped = delta.dropped.clone();
+        dropped.sort_unstable();
+        let mut broken = delta.broken.clone();
+        broken.sort_unstable();
 
-    // Phase 3: Bring target back (4–8s)
-    proxy.open();
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let hits_at_8s = mock.hits_async().await;
-    println!(
-        "target_down_and_recovery - hits at 8s (recovered): {}",
-        hits_at_8s
-    );
+        println!(
+            "target_down_and_recovery - second {}: hits = {}, requests = {:?}, created = {:?}, attempt = {:?}, dropped = {:?}, broken = {:?}, pool = {:?}, proxy = {:?}",
+            delta.second,
+            delta.hits,
+            delta.requests,
+            delta.created,
+            delta.attempt,
+            delta.dropped,
+            delta.broken,
+            delta.pool_sizes,
+            delta.proxy
+        );
+
+        match delta.second {
+            1 => {
+                assert_eq!(
+                    delta.hits, qps as usize,
+                    "second 1 should receive the full rate before the outage"
+                );
+                assert_eq!(requests, expected_split, "second 1 request split");
+                assert_eq!(created, initial_connections, "second 1 created connections");
+                assert_eq!(attempt, initial_connections, "second 1 connection attempts");
+                assert_eq!(dropped, no_connections, "second 1 dropped connections");
+                assert_eq!(broken, no_connections, "second 1 broken connections");
+                assert_proxy_second(
+                    delta,
+                    connections as u64,
+                    connections as u64,
+                    connections as u64,
+                );
+            }
+            2 => {
+                assert_eq!(delta.hits, qps as usize, "second 2 hits");
+                assert_eq!(requests, expected_split, "second 2 request split");
+                assert_eq!(created, no_connections, "second 2 created connections");
+                assert_eq!(attempt, no_connections, "second 2 connection attempts");
+                assert_eq!(dropped, no_connections, "second 2 dropped connections");
+                assert_eq!(broken, no_connections, "second 2 broken connections");
+                assert_proxy_second(delta, 0, 0, connections as u64);
+            }
+            3 => {
+                // The proxy closes its listener; every pooled connection breaks.
+                assert_eq!(delta.hits, 0, "second 3 should have no hits");
+                assert_eq!(requests, no_connections, "second 3 request split");
+                assert_eq!(created, no_connections, "second 3 created connections");
+                assert!(
+                    delta.attempt_total() > 0,
+                    "second 3 should keep retrying while the target is down"
+                );
+                assert_eq!(dropped, refill_connections, "second 3 dropped connections");
+                assert_eq!(broken, refill_connections, "second 3 broken connections");
+                assert_proxy_second(delta, 0, 0, 0);
+            }
+            4 => {
+                // Still down: no traffic, but the pool keeps retrying.
+                assert_eq!(delta.hits, 0, "second 4 should have no hits");
+                assert_eq!(requests, no_connections, "second 4 request split");
+                assert_eq!(created, no_connections, "second 4 created connections");
+                assert!(
+                    delta.attempt_total() > 0,
+                    "second 4 should keep retrying while the target is down"
+                );
+                assert_eq!(dropped, no_connections, "second 4 dropped connections");
+                assert_eq!(broken, no_connections, "second 4 broken connections");
+                assert_proxy_second(delta, 0, 0, 0);
+            }
+            5 => {
+                // Recovery: the pool refills and one missed cycle is caught up.
+                assert_eq!(
+                    delta.hits,
+                    2 * qps as usize,
+                    "second 5 should recover and deliver the catch-up cycle"
+                );
+                assert_eq!(
+                    requests,
+                    vec![2 * per_secondary_share; secondaries.len()],
+                    "second 5 should send two cycles worth of requests"
+                );
+                assert_eq!(created, refill_connections, "second 5 created connections");
+                assert!(
+                    delta.attempt_total() > 0,
+                    "second 5 should retry before the refill succeeds"
+                );
+                assert_eq!(dropped, no_connections, "second 5 dropped connections");
+                assert_eq!(broken, no_connections, "second 5 broken connections");
+                assert_proxy_second(
+                    delta,
+                    connections as u64,
+                    connections as u64,
+                    connections as u64,
+                );
+            }
+            6..=8 => {
+                assert_eq!(
+                    delta.hits, qps as usize,
+                    "second {} should be back to the full rate",
+                    delta.second
+                );
+                assert_eq!(
+                    requests, expected_split,
+                    "second {} request split",
+                    delta.second
+                );
+                assert_eq!(
+                    created, no_connections,
+                    "second {} created connections",
+                    delta.second
+                );
+                assert_eq!(
+                    attempt, no_connections,
+                    "second {} connection attempts",
+                    delta.second
+                );
+                assert_eq!(
+                    dropped, no_connections,
+                    "second {} dropped connections",
+                    delta.second
+                );
+                assert_eq!(
+                    broken, no_connections,
+                    "second {} broken connections",
+                    delta.second
+                );
+                assert_proxy_second(delta, 0, 0, connections as u64);
+            }
+            other => panic!("unexpected second {other}"),
+        }
+
+        assert_eq!(
+            delta.pool_sizes, expected_pool,
+            "second {} pool sizes should stay {:?}",
+            delta.second, expected_pool
+        );
+    }
 
     // Wait for handle_request to finish
     let result = tokio::time::timeout(Duration::from_secs(5), handle).await;
@@ -1153,47 +1741,38 @@ async fn target_down_and_recovery() {
         result.is_ok(),
         "handle_request should complete after duration"
     );
+    result.unwrap().unwrap();
     tokio::time::sleep(METRICS_SETTLE_DELAY).await;
 
+    let total_hits = mock.hits_async().await;
     let stats = combined_stats(&[&sec1, &sec2]);
-    println!("target_down_and_recovery - stats: {:?}", stats);
+    println!(
+        "target_down_and_recovery - total: {}, stats: {:?}",
+        total_hits, stats
+    );
+
+    // Two outage cycles were missed and one is recovered by catch-up.
+    assert_eq!(total_hits, 7 * qps as usize, "total hits");
 
     // Initial connections + one refill after the target recovers.
     assert_proxy_connection_counts(&proxy, &stats, connections as u64 * 2);
 
-    // --- Throughput assertions ---
-    // Before outage: ~20 hits in 2s (10 qps)
-    assert!(
-        hits_at_2s >= 15,
-        "should have significant hits before outage: got {}",
-        hits_at_2s
+    assert_eq!(
+        stats.request_count, total_hits as u64,
+        "sum of secondary request counts should equal target hits"
     );
-
-    // During outage: minimal new hits (some in-flight may complete)
-    let hits_during_down = hits_at_4s - hits_at_2s;
-    println!(
-        "target_down_and_recovery - hits during downtime: {}",
-        hits_during_down
+    assert_eq!(
+        stats.connections_created,
+        connections as u64 * 2,
+        "pool should have created the initial connections and one refill"
     );
-    assert!(
-        hits_during_down < 10,
-        "too many hits during downtime: {}",
-        hits_during_down
+    assert_eq!(
+        stats.connections_broken, connections as u64,
+        "every initial connection should have broken during the outage"
     );
-
-    // After recovery: significant new hits
-    let hits_after_recovery = hits_at_8s - hits_at_4s;
-    assert!(
-        hits_after_recovery >= 10,
-        "should have recovered and sent requests: recovery hits = {}",
-        hits_after_recovery
-    );
-
-    // --- Connection metrics assertions ---
-    assert!(
-        stats.connections_broken > 0,
-        "should have detected broken connections during outage, got broken={}",
-        stats.connections_broken
+    assert_eq!(
+        stats.connections_dropped, connections as u64,
+        "every broken connection should have been dropped"
     );
     assert!(
         stats.connections_attempt > stats.connections_created,
@@ -1201,12 +1780,12 @@ async fn target_down_and_recovery() {
         stats.connections_attempt,
         stats.connections_created
     );
-    assert!(
-        stats.connections_created >= connections as u64,
-        "pool should have refilled after recovery: created={}, configured={}",
-        stats.connections_created,
-        connections
+    assert_eq!(stats.pool_size, connections as f64, "pool size");
+    assert_eq!(
+        stats.connections_idle, stats.connections_created as f64,
+        "all refilled connections should be idle after the job"
     );
+    assert_eq!(stats.connections_busy, 0.0, "busy connections");
 }
 
 /// Target goes down permanently at t≈2s.
@@ -1232,13 +1811,131 @@ async fn target_down_permanently() {
 
     let handle = tokio::spawn(handle_request(request, cluster));
 
-    // Phase 1: Normal operation (0–2s)
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let hits_at_2s = mock.hits_async().await;
-    println!("target_down_permanently - hits at 2s: {}", hits_at_2s);
+    // Sample once per second; the target goes down permanently at t=2s.
+    let secondaries = [&sec1, &sec2];
+    let mut samples = Vec::with_capacity(duration as usize);
+    for second in 1..=duration {
+        if second == 3 {
+            proxy.close();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        samples.push(take_sample(&mock, &secondaries, Some(&proxy)).await);
+    }
+    let deltas = second_deltas(&samples);
+    let expected_split = split_evenly(qps as usize, secondaries.len());
+    let expected_pool = vec![2u64; secondaries.len()];
+    let initial_connections =
+        vec![(connections / secondaries.len() as u32) as u64; secondaries.len()];
+    let no_connections = vec![0u64; secondaries.len()];
 
-    // Phase 2: Take down the target permanently
-    proxy.close();
+    for delta in &deltas {
+        let mut requests = delta.requests.clone();
+        requests.sort_unstable();
+        let mut created = delta.created.clone();
+        created.sort_unstable();
+        let mut attempt = delta.attempt.clone();
+        attempt.sort_unstable();
+        let mut dropped = delta.dropped.clone();
+        dropped.sort_unstable();
+        let mut broken = delta.broken.clone();
+        broken.sort_unstable();
+
+        println!(
+            "target_down_permanently - second {}: hits = {}, requests = {:?}, created = {:?}, attempt = {:?}, dropped = {:?}, broken = {:?}, pool = {:?}, proxy = {:?}",
+            delta.second,
+            delta.hits,
+            delta.requests,
+            delta.created,
+            delta.attempt,
+            delta.dropped,
+            delta.broken,
+            delta.pool_sizes,
+            delta.proxy
+        );
+
+        match delta.second {
+            1 => {
+                assert_eq!(
+                    delta.hits, qps as usize,
+                    "second 1 should receive the full rate before the outage"
+                );
+                assert_eq!(requests, expected_split, "second 1 request split");
+                assert_eq!(created, initial_connections, "second 1 created connections");
+                assert_eq!(attempt, initial_connections, "second 1 connection attempts");
+                assert_eq!(dropped, no_connections, "second 1 dropped connections");
+                assert_eq!(broken, no_connections, "second 1 broken connections");
+                assert_proxy_second(
+                    delta,
+                    connections as u64,
+                    connections as u64,
+                    connections as u64,
+                );
+            }
+            2 => {
+                assert_eq!(delta.hits, qps as usize, "second 2 hits");
+                assert_eq!(requests, expected_split, "second 2 request split");
+                assert_eq!(created, no_connections, "second 2 created connections");
+                assert_eq!(attempt, no_connections, "second 2 connection attempts");
+                assert_eq!(dropped, no_connections, "second 2 dropped connections");
+                assert_eq!(broken, no_connections, "second 2 broken connections");
+                assert_proxy_second(delta, 0, 0, connections as u64);
+            }
+            3 => {
+                // The target is gone; every pooled connection breaks and the
+                // pool starts retrying without ever creating a new connection.
+                assert_eq!(delta.hits, 0, "second 3 should have no hits");
+                assert_eq!(requests, no_connections, "second 3 request split");
+                assert_eq!(created, no_connections, "second 3 created connections");
+                assert!(
+                    delta.attempt_total() > 0,
+                    "second 3 should retry while the target is down"
+                );
+                assert_eq!(dropped, initial_connections, "second 3 dropped connections");
+                assert_eq!(broken, initial_connections, "second 3 broken connections");
+                assert_proxy_second(delta, 0, 0, 0);
+            }
+            4..=10 => {
+                assert_eq!(
+                    delta.hits, 0,
+                    "second {} should stay silent while the target is down",
+                    delta.second
+                );
+                assert_eq!(
+                    requests, no_connections,
+                    "second {} request split",
+                    delta.second
+                );
+                assert_eq!(
+                    created, no_connections,
+                    "second {} created connections",
+                    delta.second
+                );
+                assert!(
+                    delta.attempt_total() > 0,
+                    "second {} should keep retrying while the target is down",
+                    delta.second
+                );
+                assert_eq!(
+                    dropped, no_connections,
+                    "second {} dropped connections",
+                    delta.second
+                );
+                assert_eq!(
+                    broken, no_connections,
+                    "second {} broken connections",
+                    delta.second
+                );
+                assert_proxy_second(delta, 0, 0, 0);
+            }
+            other => panic!("unexpected second {other}"),
+        }
+
+        assert_eq!(
+            delta.pool_sizes, expected_pool,
+            "second {} pool sizes should stay {:?}",
+            delta.second, expected_pool
+        );
+    }
 
     // Wait for the job to finish; it should complete within the duration + tolerance
     let result = tokio::time::timeout(Duration::from_secs(15), handle).await;
@@ -1246,60 +1943,47 @@ async fn target_down_permanently() {
         result.is_ok(),
         "handle_request should complete gracefully even with target down"
     );
+    result.unwrap().unwrap();
     tokio::time::sleep(METRICS_SETTLE_DELAY).await;
 
-    let final_hits = mock.hits_async().await;
+    let total_hits = mock.hits_async().await;
     let stats = combined_stats(&[&sec1, &sec2]);
     println!(
-        "target_down_permanently - final hits: {}, stats: {:?}",
-        final_hits, stats
+        "target_down_permanently - total: {}, stats: {:?}",
+        total_hits, stats
     );
+
+    // Only the two seconds before the outage delivered traffic.
+    assert_eq!(total_hits, 2 * qps as usize, "total hits");
 
     // Only the initial connections should have reached the target; every
     // reconnect after the outage is refused before it can be forwarded.
     assert_proxy_connection_counts(&proxy, &stats, connections as u64);
 
-    // --- Throughput assertions ---
-    // Had ~20 hits before outage
-    assert!(
-        hits_at_2s >= 15,
-        "should have significant hits before outage: got {}",
-        hits_at_2s
+    assert_eq!(
+        stats.request_count, total_hits as u64,
+        "sum of secondary request counts should equal target hits"
     );
-
-    // Total hits well short of full run (10s * 10qps = 100)
-    assert!(
-        final_hits < 50,
-        "total hits should be much less than full run: got {}",
-        final_hits
+    assert_eq!(
+        stats.connections_created, connections as u64,
+        "no replacement connection should be created while the target is down"
     );
-
-    // No significant hits after the outage
-    let hits_after_down = final_hits - hits_at_2s;
-    println!(
-        "target_down_permanently - hits after down: {}",
-        hits_after_down
+    assert_eq!(
+        stats.connections_broken, connections as u64,
+        "every initial connection should have broken during the outage"
     );
-    assert!(
-        hits_after_down < 10,
-        "should not have many hits after permanent down: got {}",
-        hits_after_down
+    assert_eq!(
+        stats.connections_dropped, connections as u64,
+        "every broken connection should have been dropped"
     );
-
-    // --- Connection metrics assertions ---
-    assert!(
-        stats.connections_broken > 0,
-        "should have detected broken connections, got broken={}",
-        stats.connections_broken
-    );
-
-    // Many re-connection attempts that fail
     assert!(
         stats.connections_attempt > stats.connections_created,
         "should have more attempts than successes (failed reconnects): attempt={}, created={}",
         stats.connections_attempt,
         stats.connections_created
     );
+    assert_eq!(stats.pool_size, connections as f64, "pool size");
+    assert_eq!(stats.connections_busy, 0.0, "busy connections");
 }
 
 /// Target flaps: up(0–2s) → down(2–3s) → up(3–5s) → down(5–6s) → up(6–8s).
@@ -1325,121 +2009,244 @@ async fn target_intermittent() {
 
     let handle = tokio::spawn(handle_request(request, cluster));
 
-    // Flap schedule:
-    // 0–2s: up (already open)
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let hits_up1 = mock.hits_async().await;
-    println!("target_intermittent - hits at 2s (up): {}", hits_up1);
+    // Sample once per second while driving the flap schedule:
+    // 0–2s up, 2–3s down, 3–5s up, 5–6s down, 6–8s up.
+    let secondaries = [&sec1, &sec2];
+    let mut samples = Vec::with_capacity(duration as usize);
+    for second in 1..=duration {
+        match second {
+            3 => proxy.close(),
+            4 => proxy.open(),
+            6 => proxy.close(),
+            7 => proxy.open(),
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        samples.push(take_sample(&mock, &secondaries, Some(&proxy)).await);
+    }
+    let deltas = second_deltas(&samples);
+    let expected_split = split_evenly(qps as usize, secondaries.len());
+    let per_secondary_share = (qps / secondaries.len() as u32) as u64;
+    let expected_pool = vec![2u64; secondaries.len()];
+    let initial_connections =
+        vec![(connections / secondaries.len() as u32) as u64; secondaries.len()];
+    let refill_connections = vec![2u64; secondaries.len()];
+    let no_connections = vec![0u64; secondaries.len()];
 
-    // 2–3s: down
-    proxy.close();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let hits_down1 = mock.hits_async().await;
-    println!("target_intermittent - hits at 3s (down): {}", hits_down1);
+    for delta in &deltas {
+        let mut requests = delta.requests.clone();
+        requests.sort_unstable();
+        let mut created = delta.created.clone();
+        created.sort_unstable();
+        let mut attempt = delta.attempt.clone();
+        attempt.sort_unstable();
+        let mut dropped = delta.dropped.clone();
+        dropped.sort_unstable();
+        let mut broken = delta.broken.clone();
+        broken.sort_unstable();
 
-    // 3–5s: up
-    proxy.open();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let hits_up2 = mock.hits_async().await;
-    println!("target_intermittent - hits at 5s (up): {}", hits_up2);
+        println!(
+            "target_intermittent - second {}: hits = {}, requests = {:?}, created = {:?}, attempt = {:?}, dropped = {:?}, broken = {:?}, pool = {:?}, proxy = {:?}",
+            delta.second,
+            delta.hits,
+            delta.requests,
+            delta.created,
+            delta.attempt,
+            delta.dropped,
+            delta.broken,
+            delta.pool_sizes,
+            delta.proxy
+        );
 
-    // 5–6s: down
-    proxy.close();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let hits_down2 = mock.hits_async().await;
-    println!("target_intermittent - hits at 6s (down): {}", hits_down2);
+        match delta.second {
+            1 => {
+                assert_eq!(
+                    delta.hits, qps as usize,
+                    "second 1 should receive the full rate while the target is up"
+                );
+                assert_eq!(requests, expected_split, "second 1 request split");
+                assert_eq!(created, initial_connections, "second 1 created connections");
+                assert_eq!(attempt, initial_connections, "second 1 connection attempts");
+                assert_eq!(dropped, no_connections, "second 1 dropped connections");
+                assert_eq!(broken, no_connections, "second 1 broken connections");
+                assert_proxy_second(
+                    delta,
+                    connections as u64,
+                    connections as u64,
+                    connections as u64,
+                );
+            }
+            2 | 5 => {
+                assert_eq!(
+                    delta.hits, qps as usize,
+                    "second {} should receive the full rate while the target is up",
+                    delta.second
+                );
+                assert_eq!(
+                    requests, expected_split,
+                    "second {} request split",
+                    delta.second
+                );
+                assert_eq!(
+                    created, no_connections,
+                    "second {} created connections",
+                    delta.second
+                );
+                assert_eq!(
+                    attempt, no_connections,
+                    "second {} connection attempts",
+                    delta.second
+                );
+                assert_eq!(
+                    dropped, no_connections,
+                    "second {} dropped connections",
+                    delta.second
+                );
+                assert_eq!(
+                    broken, no_connections,
+                    "second {} broken connections",
+                    delta.second
+                );
+                assert_proxy_second(delta, 0, 0, connections as u64);
+            }
+            3 | 6 => {
+                // Target down for one second: all pooled connections break.
+                assert_eq!(
+                    delta.hits, 0,
+                    "second {} should have no hits while the target is down",
+                    delta.second
+                );
+                assert_eq!(
+                    requests, no_connections,
+                    "second {} request split",
+                    delta.second
+                );
+                assert_eq!(
+                    created, no_connections,
+                    "second {} created connections",
+                    delta.second
+                );
+                assert!(
+                    delta.attempt_total() > 0,
+                    "second {} should retry while the target is down",
+                    delta.second
+                );
+                assert_eq!(
+                    dropped, refill_connections,
+                    "second {} dropped connections",
+                    delta.second
+                );
+                assert_eq!(
+                    broken, refill_connections,
+                    "second {} broken connections",
+                    delta.second
+                );
+                assert_proxy_second(delta, 0, 0, 0);
+            }
+            4 | 7 => {
+                // Recovery after a one-second outage: refill plus one caught-up
+                // cycle, then the next second is back to normal.
+                assert_eq!(
+                    delta.hits,
+                    2 * qps as usize,
+                    "second {} should recover and deliver the catch-up cycle",
+                    delta.second
+                );
+                assert_eq!(
+                    requests,
+                    vec![2 * per_secondary_share; secondaries.len()],
+                    "second {} should send two cycles worth of requests",
+                    delta.second
+                );
+                assert_eq!(
+                    created, refill_connections,
+                    "second {} created connections",
+                    delta.second
+                );
+                assert!(
+                    delta.attempt_total() > 0,
+                    "second {} should retry before the refill succeeds",
+                    delta.second
+                );
+                assert_eq!(
+                    dropped, no_connections,
+                    "second {} dropped connections",
+                    delta.second
+                );
+                assert_eq!(
+                    broken, no_connections,
+                    "second {} broken connections",
+                    delta.second
+                );
+                assert_proxy_second(
+                    delta,
+                    connections as u64,
+                    connections as u64,
+                    connections as u64,
+                );
+            }
+            8 => {
+                assert_eq!(
+                    delta.hits, qps as usize,
+                    "second 8 should be back to the full rate"
+                );
+                assert_eq!(requests, expected_split, "second 8 request split");
+                assert_eq!(created, no_connections, "second 8 created connections");
+                assert_eq!(attempt, no_connections, "second 8 connection attempts");
+                assert_eq!(dropped, no_connections, "second 8 dropped connections");
+                assert_eq!(broken, no_connections, "second 8 broken connections");
+                assert_proxy_second(delta, 0, 0, connections as u64);
+            }
+            other => panic!("unexpected second {other}"),
+        }
 
-    // 6–8s: up
-    proxy.open();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let hits_up3 = mock.hits_async().await;
-    println!("target_intermittent - hits at 8s (up): {}", hits_up3);
+        assert_eq!(
+            delta.pool_sizes, expected_pool,
+            "second {} pool sizes should stay {:?}",
+            delta.second, expected_pool
+        );
+    }
 
     let result = tokio::time::timeout(Duration::from_secs(5), handle).await;
     assert!(
         result.is_ok(),
         "handle_request should complete after intermittent failures"
     );
+    result.unwrap().unwrap();
     tokio::time::sleep(METRICS_SETTLE_DELAY).await;
 
-    let final_hits = mock.hits_async().await;
+    let total_hits = mock.hits_async().await;
     let stats = combined_stats(&[&sec1, &sec2]);
     println!(
-        "target_intermittent - final: {}, stats: {:?}",
-        final_hits, stats
+        "target_intermittent - total: {}, stats: {:?}",
+        total_hits, stats
     );
+
+    // Every outage cycle is recovered by the following catch-up cycle, so the
+    // scheduled total is delivered in full.
+    assert_eq!(total_hits, qps as usize * duration as usize, "total hits");
 
     // Initial connections + one refill after each of the two recoveries.
     assert_proxy_connection_counts(&proxy, &stats, connections as u64 * 3);
 
-    // --- Throughput assertions ---
-    // First up phase should have produced hits
-    assert!(
-        hits_up1 >= 10,
-        "should have hits during first up phase: {}",
-        hits_up1
+    assert_eq!(
+        stats.request_count, total_hits as u64,
+        "sum of secondary request counts should equal target hits"
     );
-
-    // During first down, minimal new hits
-    let delta_down1 = hits_down1 - hits_up1;
-    assert!(
-        delta_down1 < 10,
-        "too many hits during first down phase: {}",
-        delta_down1
-    );
-
-    // Recovery during second up phase
-    let delta_up2 = hits_up2 - hits_down1;
-    assert!(
-        delta_up2 >= 5,
-        "should recover during second up phase: got {} new hits",
-        delta_up2
-    );
-
-    // During second down, minimal new hits
-    let delta_down2 = hits_down2 - hits_up2;
-    assert!(
-        delta_down2 < 10,
-        "too many hits during second down phase: {}",
-        delta_down2
-    );
-
-    // Recovery during third up phase
-    let delta_up3 = hits_up3 - hits_down2;
-    assert!(
-        delta_up3 >= 5,
-        "should recover during third up phase: got {} new hits",
-        delta_up3
-    );
-
-    // Total: degraded but substantial (> 30 out of theoretical 80)
-    assert!(
-        final_hits > 30,
-        "total hits should be significant despite flapping: {}",
-        final_hits
-    );
-    // Catch-up after recovery can deliver all scheduled requests, so the outage
-    // is visible in the per-phase deltas above rather than in the final total.
-    assert!(
-        final_hits <= 80,
-        "total hits should not exceed the scheduled requests: {}",
-        final_hits
-    );
-
-    // --- Connection metrics assertions ---
-    assert!(
-        stats.connections_broken > 0,
-        "should have broken connections from repeated outages: broken={}",
-        stats.connections_broken
-    );
-
-    // Pool should have created more connections than the initial config
-    // because it refills after each outage.
-    assert!(
-        stats.connections_created > connections as u64,
-        "pool should have created replacement connections: created={}, initial config={}",
+    assert_eq!(
         stats.connections_created,
-        connections
+        connections as u64 * 3,
+        "pool should have created the initial connections and one refill per recovery"
+    );
+    assert_eq!(
+        stats.connections_broken,
+        connections as u64 * 2,
+        "both outages should have broken every pooled connection"
+    );
+    assert_eq!(
+        stats.connections_dropped,
+        connections as u64 * 2,
+        "every broken connection should have been dropped"
     );
     assert!(
         stats.connections_attempt > stats.connections_created,
@@ -1447,4 +2254,10 @@ async fn target_intermittent() {
         stats.connections_attempt,
         stats.connections_created
     );
+    assert_eq!(stats.pool_size, connections as f64, "pool size");
+    assert_eq!(
+        stats.connections_idle, stats.connections_created as f64,
+        "all refilled connections should be idle after the job"
+    );
+    assert_eq!(stats.connections_busy, 0.0, "busy connections");
 }
