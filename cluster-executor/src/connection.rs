@@ -33,7 +33,6 @@ pub(crate) struct QueuePool {
     pub(crate) connections: VecDeque<HttpConnection>,
     pub(crate) return_rx: mpsc::UnboundedReceiver<HttpConnection>,
     pub(crate) return_tx: mpsc::UnboundedSender<HttpConnection>,
-    // pub(crate) new_connections: SharedMutableVec,
     new_connections_rx: mpsc::UnboundedReceiver<NewConnMsg>,
     new_connections_tx: mpsc::UnboundedSender<NewConnMsg>,
     busy_connections: usize,
@@ -123,18 +122,9 @@ impl QueuePool {
         // claim returned connections
         let returned_to_pool = self.claim_connections_mpsc();
 
-        //add new connections
-        let mut failed_conn = 0;
-        while let Ok(msg) = self.new_connections_rx.try_recv() {
-            match msg {
-                NewConnMsg::Connection(conn) => {
-                    self.connections.extend(conn);
-                }
-                NewConnMsg::Failed((failed, _)) => {
-                    failed_conn += failed;
-                }
-            }
-        }
+        // add new connections
+        let (new_conn, failed_conn) = get_new_connection(&mut self.new_connections_rx);
+        self.connections.extend(new_conn);
 
         self.busy_connections -= returned_to_pool;
         if self.elastic {
@@ -224,37 +214,6 @@ impl QueuePool {
     pub fn get_return_pool(&self) -> UnboundedSender<HttpConnection> {
         self.return_tx.clone()
     }
-
-    // Add or remove connections
-    // #[allow(clippy::comparison_chain)]
-    // async fn resize_connection_pool(
-    //     new_connections_tx: UnboundedSender<NewConnMsg>,
-    //     created_new_connections: Vec<HttpConnection>,
-    //     host_port: String,
-    //     diff: i64,
-    //     keep_alive: ConnectionKeepAlive,
-    //     metrics: Arc<Metrics>,
-    // ) {
-    //     debug!("resizing pool by: {}", &diff);
-    //     if diff < 0 {
-    //         // remove connections from the pool
-    //         let diff = diff.unsigned_abs() as usize;
-    //         // try removing new connections
-    //         let removed = QueuePool::resize_conn_container_vec(created_new_connections, diff);
-    //         debug!("removed {} connections from new connection pool", &removed);
-    //         if removed > 0 {
-    //             metrics.pool_connection_dropped(removed as u64);
-    //             metrics.pool_connection_idle(-(removed as f64));
-    //         }
-    //         // previously there was a logic to remove from recycled connections, but now there is as
-    //         // pool resize logic on every get connection request, so no need to do that.
-    //     } else if diff > 0 {
-    //         // need to add new connections
-    //         debug!("resizing, requesting {} more connections", diff);
-    //         Self::add_new_connection(new_connections_tx, host_port, diff, keep_alive, metrics)
-    //             .await;
-    //     }
-    // }
 
     async fn add_new_connection(
         new_connections_tx: UnboundedSender<NewConnMsg>,
@@ -440,15 +399,282 @@ fn get_expiry(ttl: u32) -> u64 {
     since_epoch().saturating_add(ttl as u64)
 }
 
-/*
-async fn ready_connection(conn: &mut HttpConnection) -> Result<(), ()> {
-    trace!("Checking if connection is not ready");
-    match timeout(Duration::from_millis(10), conn.request_handle.ready()).await {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            warn!("Connection is not ready - {:?}", err);
-            Err(())
+#[cfg(test)]
+mod test {
+    use super::*;
+    use httpmock::MockServer;
+    use overload_metrics::MetricsFactory;
+    use std::num::NonZeroU32;
+    use std::sync::Once;
+
+    static ONCE: Once = Once::new();
+
+    fn setup() {
+        ONCE.call_once(|| {
+            let _ = env_logger::Builder::from_env(
+                env_logger::Env::default().filter_or(env_logger::DEFAULT_FILTER_ENV, "trace"),
+            )
+            .format_timestamp(Some(env_logger::TimestampPrecision::Millis))
+            .try_init();
+        });
+    }
+
+    fn get_metric_value(factory: &MetricsFactory, name: &str) -> Option<f64> {
+        for mf in factory.registry().gather() {
+            if mf.get_name() == name {
+                if let Some(m) = mf.get_metric().first() {
+                    if m.has_counter() {
+                        return Some(m.get_counter().get_value());
+                    } else if m.has_gauge() {
+                        return Some(m.get_gauge().get_value());
+                    }
+                }
+            }
         }
+        None
+    }
+
+    fn test_pool(host_port: String, elastic: bool) -> QueuePool {
+        QueuePool::new(host_port, ConnectionKeepAlive::default(), elastic)
+    }
+
+    #[tokio::test]
+    async fn test_pool_scale_up_and_metrics() {
+        setup();
+        let mock_server = MockServer::start_async().await;
+        let factory = MetricsFactory::default();
+        let metrics = factory.metrics("test-scale-up").await;
+        let mut pool = test_pool(mock_server.address().to_string(), false);
+
+        pool.set_connection_count(4, &metrics).await;
+        assert_eq!(pool.max_connection, 4);
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Verify metrics after scale-up: 4 attempted, 4 succeeded, 4 idle
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_new_connection_attempt"),
+            Some(4.0)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_new_connection_success"),
+            Some(4.0)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_idle"),
+            Some(4.0)
+        );
+
+        let conns = pool.get_connections(4, &metrics).await;
+        assert_eq!(conns.len(), 4);
+        assert_eq!(pool.busy_connections, 4);
+        assert_eq!(pool.connections.len(), 0);
+
+        // After checkout: 4 busy, 0 idle
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_busy"),
+            Some(4.0)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_idle"),
+            Some(0.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pool_scale_down_and_metrics() {
+        setup();
+        let mock_server = MockServer::start_async().await;
+        let factory = MetricsFactory::default();
+        let metrics = factory.metrics("test-scale-down").await;
+        let mut pool = test_pool(mock_server.address().to_string(), false);
+
+        pool.set_connection_count(4, &metrics).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Ingest into idle connections queue
+        let conns = pool.get_connections(0, &metrics).await;
+        assert!(conns.is_empty());
+        assert_eq!(pool.connections.len(), 4);
+
+        // Scale down to 2
+        pool.set_connection_count(2, &metrics).await;
+        assert_eq!(pool.max_connection, 2);
+        assert_eq!(pool.connections.len(), 2);
+
+        // Verify dropped metrics: 2 dropped, idle adjusted to 2.0
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_dropped"),
+            Some(2.0)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_idle"),
+            Some(2.0)
+        );
+
+        let conns = pool.get_connections(2, &metrics).await;
+        assert_eq!(conns.len(), 2);
+        assert_eq!(pool.busy_connections, 2);
+        assert_eq!(pool.connections.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_checkout_and_return_lifecycle_and_metrics() {
+        setup();
+        let mock_server = MockServer::start_async().await;
+        let factory = MetricsFactory::default();
+        let metrics = factory.metrics("test-checkout-return").await;
+        let mut pool = test_pool(mock_server.address().to_string(), false);
+
+        pool.set_connection_count(3, &metrics).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let conns = pool.get_connections(3, &metrics).await;
+        assert_eq!(conns.len(), 3);
+        assert_eq!(pool.busy_connections, 3);
+        assert_eq!(pool.connections.len(), 0);
+
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_busy"),
+            Some(3.0)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_idle"),
+            Some(0.0)
+        );
+
+        // Return 2 connections to the pool
+        let return_pool = pool.get_return_pool();
+        let mut iter = conns.into_iter();
+        let c1 = iter.next().unwrap();
+        let c2 = iter.next().unwrap();
+        QueuePool::return_connection(&return_pool, c1, &metrics).await;
+        QueuePool::return_connection(&return_pool, c2, &metrics).await;
+
+        // Immediately after return: busy is 1.0, idle is 2.0
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_busy"),
+            Some(1.0)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_idle"),
+            Some(2.0)
+        );
+
+        // Checkout 1 connection: should reclaim the 2 returned connections
+        // busy = 3 (initial) - 2 (returned) + 1 (checked out) = 2
+        let conns = pool.get_connections(1, &metrics).await;
+        assert_eq!(conns.len(), 1);
+        assert_eq!(pool.busy_connections, 2);
+        assert_eq!(pool.connections.len(), 1);
+
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_busy"),
+            Some(2.0)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_idle"),
+            Some(1.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_elastic_pool_and_metrics() {
+        setup();
+        let mock_server = MockServer::start_async().await;
+        let factory = MetricsFactory::default();
+        let metrics = factory.metrics("test-elastic").await;
+        let mut pool = test_pool(mock_server.address().to_string(), true);
+
+        assert!(pool.elastic);
+        assert_eq!(pool.max_connection, 0);
+
+        // Requesting connections from empty elastic pool triggers background addition
+        let conns = pool.get_connections(2, &metrics).await;
+        assert!(conns.is_empty());
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_new_connection_attempt"),
+            Some(2.0)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_new_connection_success"),
+            Some(2.0)
+        );
+
+        let conns = pool.get_connections(2, &metrics).await;
+        assert_eq!(conns.len(), 2);
+        assert_eq!(pool.busy_connections, 2);
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_busy"),
+            Some(2.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_expired_and_reuse_limit_drop() {
+        setup();
+        let mock_server = MockServer::start_async().await;
+        let factory = MetricsFactory::default();
+        let metrics = factory.metrics("test-expiry").await;
+
+        let keep_alive = ConnectionKeepAlive {
+            ttl: 0, // Expire immediately
+            max_request_per_connection: NonZeroU32::new(1).unwrap(),
+        };
+        let mut pool = QueuePool::new(mock_server.address().to_string(), keep_alive, false);
+
+        pool.set_connection_count(1, &metrics).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut conns = pool.get_connections(1, &metrics).await;
+        assert_eq!(conns.len(), 1);
+
+        // Returning an expired connection marks it should_drop = true
+        let return_pool = pool.get_return_pool();
+        QueuePool::return_connection(&return_pool, conns.pop().unwrap(), &metrics).await;
+
+        // Next checkout detects should_drop, drops it, and refills
+        let conns = pool.get_connections(1, &metrics).await;
+        assert!(conns.is_empty(), "Expired connection was dropped");
+
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_dropped"),
+            Some(1.0)
+        );
+
+        // Yield to let the spawned refill task record its attempt
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_new_connection_attempt"),
+            Some(2.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connection_failure_resilience_and_metrics() {
+        let factory = MetricsFactory::default();
+        let metrics = factory.metrics("test-failure").await;
+
+        let unused_port = portpicker::pick_unused_port().expect("No port available");
+        let mut pool = test_pool(format!("127.0.0.1:{}", unused_port), false);
+
+        pool.set_connection_count(2, &metrics).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let conns = pool.get_connections(0, &metrics).await;
+        assert!(conns.is_empty());
+        assert_eq!(pool.connections.len(), 0);
+
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_new_connection_attempt"),
+            Some(2.0)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_new_connection_success"),
+            Some(0.0)
+        );
     }
 }
-*/
