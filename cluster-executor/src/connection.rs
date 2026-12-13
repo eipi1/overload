@@ -21,11 +21,37 @@ pub use overload_http::ConnectionKeepAlive;
 const ENV_NAME_POOL_CONNECTION_TIMEOUT: &str = "POOL_CONNECTION_TIMEOUT";
 const DEFAULT_POOL_CONNECTION_TIMEOUT: u64 = 1000;
 
+/// Delay before the first retry after a failed connection attempt.
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(25);
+/// Retries only back off when more than this percentage of a batch fails.
+const ERROR_RATE_THRESHOLD: u8 = 25;
+
+const ENV_NAME_POOL_RETRY_MAX_DELAY: &str = "POOL_CONNECTION_RETRY_MAX_DELAY";
+const DEFAULT_POOL_RETRY_MAX_DELAY: u64 = 500;
+
 pub fn pool_connection_timeout() -> u64 {
     env::var(ENV_NAME_POOL_CONNECTION_TIMEOUT)
         .map_err(|_| ())
         .and_then(|val| u64::from_str(&val).map_err(|_| ()))
         .unwrap_or(DEFAULT_POOL_CONNECTION_TIMEOUT)
+}
+
+fn pool_retry_max_delay() -> Duration {
+    Duration::from_millis(
+        env::var(ENV_NAME_POOL_RETRY_MAX_DELAY)
+            .map_err(|_| ())
+            .and_then(|val| u64::from_str(&val).map_err(|_| ()))
+            .unwrap_or(DEFAULT_POOL_RETRY_MAX_DELAY),
+    )
+}
+
+/// Rounded percentage of connection attempts that failed in one batch.
+fn error_rate_percent(failed: u64, attempted: u64) -> u8 {
+    if attempted == 0 {
+        return 0;
+    }
+    let rounded = failed.saturating_mul(100).saturating_add(attempted / 2) / attempted;
+    rounded.min(100) as u8
 }
 
 pub(crate) struct QueuePool {
@@ -46,12 +72,105 @@ pub(crate) struct QueuePool {
     elastic: bool,
     keep_alive: ConnectionKeepAlive,
     pub(crate) last_use: Instant,
+    retry: RetryThrottle,
     // failed_connection: Arc<AtomicUsize>,
 }
 
 enum NewConnMsg {
-    Connection(Vec<HttpConnection>),
-    Failed((usize, Instant)),
+    /// Result of one batch of connection attempts.
+    Attempt {
+        connections: Vec<HttpConnection>,
+        failed: usize,
+        at: Instant,
+    },
+}
+
+/// Throttles connection attempts after failures.
+///
+/// While backing off, only one connection is probed at a time. Once the probe
+/// succeeds, the remaining pending connections are requested immediately.
+struct RetryThrottle {
+    /// Connections the pool still needs that have not started connecting yet.
+    pending: u64,
+    /// Connections in the attempt currently running.
+    in_flight: u64,
+    /// Whether the last attempt failed above the error-rate threshold.
+    backing_off: bool,
+    /// Delay before the next attempt while backing off.
+    delay: Duration,
+    max_delay: Duration,
+    next_attempt_at: Instant,
+}
+
+impl RetryThrottle {
+    fn new() -> Self {
+        let max_delay = pool_retry_max_delay();
+        Self {
+            pending: 0,
+            in_flight: 0,
+            backing_off: false,
+            delay: INITIAL_RETRY_DELAY.min(max_delay),
+            max_delay,
+            next_attempt_at: Instant::now(),
+        }
+    }
+
+    fn request(&mut self, count: u64) {
+        self.pending = self.pending.saturating_add(count);
+    }
+
+    fn cancel(&mut self, count: u64) {
+        // Only queued work can be cancelled; an in-flight attempt has already
+        // started creating connections and will report back on its own.
+        self.pending = self.pending.saturating_sub(count);
+    }
+
+    /// Start an attempt and return how many connections to create.
+    ///
+    /// Returns `None` while an attempt is already running or the backoff has
+    /// not elapsed yet.
+    fn begin_attempt(&mut self, now: Instant) -> Option<u64> {
+        if self.pending == 0 || self.in_flight > 0 || now < self.next_attempt_at {
+            return None;
+        }
+        let count = if self.backing_off { 1 } else { self.pending };
+        self.pending -= count;
+        self.in_flight = count;
+        Some(count)
+    }
+
+    /// Update the throttle with the outcome of the last attempt.
+    fn record_result(&mut self, created: u64, failed: u64, finished_at: Instant, now: Instant) {
+        self.in_flight = 0;
+        // Failed connections go back to the queue; created ones are done.
+        self.pending = self.pending.saturating_add(failed);
+
+        let error_rate = error_rate_percent(failed, created + failed);
+        if error_rate > ERROR_RATE_THRESHOLD {
+            self.back_off(finished_at);
+        } else {
+            self.reset(now);
+        }
+    }
+
+    fn back_off(&mut self, finished_at: Instant) {
+        // The first failure starts the backoff at the initial delay; later
+        // failures double it up to the configured maximum.
+        self.delay = if self.backing_off {
+            self.delay.saturating_mul(2)
+        } else {
+            INITIAL_RETRY_DELAY
+        }
+        .min(self.max_delay);
+        self.backing_off = true;
+        self.next_attempt_at = finished_at + self.delay;
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.backing_off = false;
+        self.delay = INITIAL_RETRY_DELAY.min(self.max_delay);
+        self.next_attempt_at = now;
+    }
 }
 
 impl QueuePool {
@@ -72,6 +191,7 @@ impl QueuePool {
             elastic: elastic_pool,
             keep_alive,
             last_use: Instant::now(),
+            retry: RetryThrottle::new(),
         }
     }
 
@@ -80,29 +200,38 @@ impl QueuePool {
             self.elastic = false; // make it non-elastic as max_connection has changed
         }
 
-        let (new_connections, _failed) = get_new_connection(&mut self.new_connections_rx);
-
+        // add new (already created) connections from mpsc
+        let new_connections = get_new_connection(&mut self.new_connections_rx, &mut self.retry);
         self.connections.extend(new_connections);
 
-        let active_con = self.connections.len() + self.busy_connections;
+        let idle = self.connections.len();
+        let pending = self.retry.pending;
+        let in_flight = self.retry.in_flight;
+        let active_con = idle + self.busy_connections + (pending + in_flight) as usize;
+
         if active_con > connection_count {
-            // Pool is scaling down: drop excess idle connections
-            let to_drop = std::cmp::min(active_con - connection_count, self.connections.len());
-            self.connections
-                .drain((self.connections.len() - to_drop)..self.connections.len());
-            metrics.pool_connection_dropped(to_drop as u64);
-            metrics.pool_connection_idle(-(to_drop as f64));
+            // Pool is scaling down: cancel pending work first, then drop
+            // excess idle connections.
+            let mut excess = (active_con - connection_count) as u64;
+            let cancel = excess.min(pending);
+            if cancel > 0 {
+                self.retry.cancel(cancel);
+                excess -= cancel;
+            }
+            let to_drop = std::cmp::min(excess as usize, idle);
+            if to_drop > 0 {
+                self.connections.drain((idle - to_drop)..idle);
+                metrics.pool_connection_dropped(to_drop as u64);
+                metrics.pool_connection_idle(-(to_drop as f64));
+            }
         } else if active_con < connection_count {
             // Pool is scaling up: request more connections
-            let diff = (connection_count - active_con) as i64;
-            tokio::spawn(Self::add_new_connection(
-                self.new_connections_tx.clone(),
-                self.host_port.clone(),
-                diff,
-                self.keep_alive,
-                metrics.clone(),
-            ));
+            let diff = (connection_count - active_con) as u64;
+            self.retry.request(diff);
         }
+
+        self.add_new_connection_mut(0, metrics);
+
         debug!(
             "[set_connection_count] pool size resizing max_connection: {}, active: {}, target: {}",
             self.max_connection, active_con, connection_count
@@ -123,37 +252,52 @@ impl QueuePool {
         let returned_to_pool = self.claim_connections_mpsc();
 
         // add new connections
-        let (new_conn, failed_conn) = get_new_connection(&mut self.new_connections_rx);
+        let new_conn = get_new_connection(&mut self.new_connections_rx, &mut self.retry);
         self.connections.extend(new_conn);
 
         self.busy_connections -= returned_to_pool;
         if self.elastic {
-            let diff = self.connections.len() as i64 - connection_request as i64;
-            if diff < 0 {
-                let diff = diff.abs();
-                debug!("elastic pool, requesting {} more connections", diff);
+            let outstanding =
+                self.connections.len() as u64 + self.retry.pending + self.retry.in_flight;
+            let deficit = (connection_request as u64).saturating_sub(outstanding);
+            if deficit > 0 {
+                debug!("elastic pool, requesting {} more connections", deficit);
                 // need more connections
-                self.add_new_connection_mut(diff, metrics);
+                self.retry.request(deficit);
             }
         } else {
             //re-enforce the pool size
             let available = self.connections.len();
-            let current_active = available + self.busy_connections;
+            let current_active = available
+                + self.busy_connections
+                + (self.retry.pending + self.retry.in_flight) as usize;
             let diff = current_active as i64 - self.max_connection;
             if diff > 0 {
                 debug!(
                     "re-enforce the pool size - busy: {}, available: {}, pool size: {}",
                     self.busy_connections, available, self.max_connection
                 );
-                //has extra connections, drop them
-                self.connections
-                    .truncate((std::cmp::max(0, available as i64 - diff)) as usize);
-                let change = available - self.connections.len();
-                if change > 0 {
-                    metrics.pool_connection_dropped(change as u64);
-                    metrics.pool_connection_idle(-(change as f64));
+                //has extra connections, drop them. Cancel not-yet-attempted
+                //work first so a scaled-down pool stops probing the target.
+                let mut excess = diff as u64;
+                let cancel = excess.min(self.retry.pending);
+                if cancel > 0 {
+                    self.retry.cancel(cancel);
+                    excess -= cancel;
+                }
+                let to_drop = std::cmp::min(excess as usize, available);
+                if to_drop > 0 {
+                    self.connections.truncate(available - to_drop);
+                    metrics.pool_connection_dropped(to_drop as u64);
+                    metrics.pool_connection_idle(-(to_drop as f64));
                 }
             }
+        }
+
+        // Only create connections when someone actually needs them; a call
+        // that drains results with a zero request must not trigger new work.
+        if connection_request > 0 {
+            self.add_new_connection_mut(0, metrics);
         }
 
         let available = self.connections.len();
@@ -182,29 +326,40 @@ impl QueuePool {
                 broken += 1;
             }
         }
-        // refill broken & dropped connections
-        self.add_new_connection_mut((broken + dropped + failed_conn as u64) as i64, metrics);
+        // refill broken & dropped connections (failed attempts are re-queued
+        // by the refill gate when their result is ingested).
+        let removed = broken + dropped;
         metrics.pool_connection_broken(broken);
-        metrics.pool_connection_dropped(broken + dropped);
-        let len = vec.len();
-        self.busy_connections += len;
-        let len = len as f64;
-        metrics.pool_connection_busy(len);
-        metrics.pool_connection_idle(-(len));
+        metrics.pool_connection_dropped(removed);
+        if connection_request > 0 {
+            self.add_new_connection_mut(removed as i64, metrics);
+        }
+        let checked_out = vec.len();
+        self.busy_connections += checked_out;
+        // Discarded connections leave the idle set just like checked-out ones.
+        metrics.pool_connection_busy(checked_out as f64);
+        metrics.pool_connection_idle(-((checked_out as u64 + removed) as f64));
         vec
     }
 
     fn add_new_connection_mut(&mut self, count: i64, metrics: &Arc<Metrics>) {
-        debug!("[add_new_connection_mut] - adding {count} new connections");
-        if count == 0 {
-            return;
+        if count > 0 {
+            self.retry.request(count as u64);
         }
+        let Some(count) = self.retry.begin_attempt(Instant::now()) else {
+            debug!(
+                "[add_new_connection_mut] - delaying {} pending connections",
+                self.retry.pending
+            );
+            return;
+        };
+        debug!("[add_new_connection_mut] - adding {count} new connections");
         let new_connections = self.new_connections_tx.clone();
         let host_port = self.host_port.clone();
         let conn_gen = Self::add_new_connection(
             new_connections,
             host_port,
-            count,
+            count as i64,
             self.keep_alive,
             metrics.clone(),
         );
@@ -223,7 +378,8 @@ impl QueuePool {
         metrics: Arc<Metrics>,
     ) {
         debug!("Adding {} new connections", count);
-        metrics.pool_connection_attempt(count as u64);
+        let attempted = count.max(0) as u64;
+        metrics.pool_connection_attempt(attempted);
         let mut futures = FuturesUnordered::new();
         for _ in 0..count {
             let host = host_port.clone();
@@ -247,23 +403,23 @@ impl QueuePool {
         }
         drop(futures);
 
-        let failed = count as usize - len;
-        if let Err(e) = new_connections_tx.send(NewConnMsg::Connection(conn)) {
+        let failed = attempted - len as u64;
+        let error_rate = error_rate_percent(failed, attempted);
+        if let Err(e) = new_connections_tx.send(NewConnMsg::Attempt {
+            connections: conn,
+            failed: failed as usize,
+            at: Instant::now(),
+        }) {
             error!(
-                "[add_new_connection] Failed to send connection NewConnMsg::Connection: {}",
+                "[add_new_connection] Failed to send connection NewConnMsg::Attempt: {}",
                 e
             );
         };
 
-        if let Err(e) = new_connections_tx.send(NewConnMsg::Failed((failed, Instant::now()))) {
-            error!(
-                "[add_new_connection] Failed to send connection NewConnMsg::Failed: {}",
-                e
-            );
-        };
-
-        debug!("Added {} new connections", len);
-        debug!("failed to add {} connections", failed);
+        debug!(
+            "Added {} new connections, failed {}, error rate {}%",
+            len, failed, error_rate
+        );
         metrics.pool_connection_success(len as u64);
         metrics.pool_connection_idle(len as f64);
     }
@@ -312,20 +468,24 @@ impl QueuePool {
 
 fn get_new_connection(
     new_connections_rx: &mut mpsc::UnboundedReceiver<NewConnMsg>,
-) -> (Vec<HttpConnection>, usize) {
-    let mut failed_conn = 0;
+    retry: &mut RetryThrottle,
+) -> Vec<HttpConnection> {
+    let now = Instant::now();
     let mut new_connections = vec![];
     while let Ok(msg) = new_connections_rx.try_recv() {
         match msg {
-            NewConnMsg::Connection(mut conn) => {
+            NewConnMsg::Attempt {
+                connections: mut conn,
+                failed,
+                at,
+            } => {
+                let created = conn.len() as u64;
+                retry.record_result(created, failed as u64, at, now);
                 new_connections.append(&mut conn);
-            }
-            NewConnMsg::Failed((failed, _)) => {
-                failed_conn += failed;
             }
         }
     }
-    (new_connections, failed_conn)
+    new_connections
 }
 
 #[allow(dead_code)]
@@ -438,6 +598,175 @@ mod test {
         QueuePool::new(host_port, ConnectionKeepAlive::default(), elastic)
     }
 
+    fn test_throttle(max_delay: Duration) -> RetryThrottle {
+        RetryThrottle {
+            pending: 0,
+            in_flight: 0,
+            backing_off: false,
+            delay: INITIAL_RETRY_DELAY.min(max_delay),
+            max_delay,
+            next_attempt_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn test_error_rate_percent() {
+        assert_eq!(error_rate_percent(0, 0), 0);
+        assert_eq!(error_rate_percent(0, 4), 0);
+        assert_eq!(error_rate_percent(1, 4), 25);
+        assert_eq!(error_rate_percent(1, 3), 33);
+        assert_eq!(error_rate_percent(2, 4), 50);
+        assert_eq!(error_rate_percent(4, 4), 100);
+        // More failures than attempts cannot exceed 100%.
+        assert_eq!(error_rate_percent(5, 4), 100);
+    }
+
+    #[test]
+    fn test_retry_probes_then_fills() {
+        let now = Instant::now();
+        let mut retry = test_throttle(Duration::from_millis(500));
+        retry.backing_off = true;
+        retry.delay = Duration::from_millis(100);
+        retry.next_attempt_at = now + retry.delay;
+        retry.request(3);
+
+        // Nothing may happen before the delay elapses or while a probe runs.
+        assert_eq!(retry.begin_attempt(now), None);
+        let probe_at = now + Duration::from_millis(100);
+        assert_eq!(retry.begin_attempt(probe_at), Some(1));
+        assert_eq!(retry.begin_attempt(probe_at), None, "probe is in flight");
+
+        // A successful probe resets the backoff and immediately releases the
+        // rest of the pending batch.
+        retry.record_result(1, 0, probe_at, probe_at);
+        assert!(!retry.backing_off);
+        assert_eq!(retry.pending, 2);
+        assert_eq!(retry.begin_attempt(probe_at), Some(2));
+    }
+
+    #[test]
+    fn test_cancel_only_removes_queued_connections() {
+        let mut retry = test_throttle(Duration::from_millis(500));
+        retry.request(4);
+        let now = Instant::now();
+        assert_eq!(retry.begin_attempt(now), Some(4));
+        assert_eq!(retry.in_flight, 4);
+
+        // Additional demand while the batch is running is queued and may be
+        // cancelled, but the in-flight batch keeps going.
+        retry.request(2);
+        retry.cancel(5);
+        assert_eq!(retry.pending, 0);
+        assert_eq!(retry.in_flight, 4);
+
+        retry.record_result(4, 0, now, now);
+        assert_eq!(retry.pending, 0);
+        assert_eq!(retry.in_flight, 0);
+    }
+
+    #[test]
+    fn test_cancel_during_in_flight_keeps_failed_retries() {
+        let mut retry = test_throttle(Duration::from_millis(500));
+        retry.request(4);
+        let now = Instant::now();
+        assert_eq!(retry.begin_attempt(now), Some(4));
+        retry.request(2);
+
+        // Scaling down asks to cancel more than the queued count. The running
+        // attempt must survive, and all of its failures must be retried.
+        retry.cancel(10);
+        assert_eq!(retry.pending, 0);
+        assert_eq!(retry.in_flight, 4);
+
+        retry.record_result(0, 4, now, now);
+        assert_eq!(retry.pending, 4);
+        assert_eq!(retry.in_flight, 0);
+    }
+
+    #[test]
+    fn test_retry_threshold() {
+        // Exactly 25% is not a backoff: the failed connection is retried.
+        let mut retry = test_throttle(Duration::from_millis(500));
+        retry.request(4);
+        let now = Instant::now();
+        assert_eq!(retry.begin_attempt(now), Some(4));
+        retry.record_result(3, 1, now, now);
+        assert!(!retry.backing_off);
+        assert_eq!(retry.pending, 1);
+        assert_eq!(retry.begin_attempt(now), Some(1));
+
+        // Above 25% the throttle backs off and probes a single connection.
+        let mut retry = test_throttle(Duration::from_millis(500));
+        retry.request(4);
+        let now = Instant::now();
+        assert_eq!(retry.begin_attempt(now), Some(4));
+        retry.record_result(2, 2, now, now);
+        assert!(retry.backing_off);
+        assert_eq!(retry.pending, 2);
+        assert_eq!(retry.delay, INITIAL_RETRY_DELAY);
+        assert_eq!(retry.begin_attempt(now), None);
+        assert_eq!(retry.begin_attempt(now + INITIAL_RETRY_DELAY), Some(1));
+    }
+
+    #[test]
+    fn test_retry_backoff_caps() {
+        let max_delay = Duration::from_millis(500);
+        let mut retry = test_throttle(max_delay);
+        let mut expected = INITIAL_RETRY_DELAY.min(max_delay);
+        retry.request(1);
+
+        for iteration in 0..10 {
+            let attempt_at = retry.next_attempt_at;
+            assert_eq!(
+                retry.begin_attempt(attempt_at),
+                Some(1),
+                "iteration {iteration}"
+            );
+
+            retry.record_result(0, 1, attempt_at, attempt_at);
+            expected = if iteration == 0 {
+                INITIAL_RETRY_DELAY.min(max_delay)
+            } else {
+                (expected * 2).min(max_delay)
+            };
+            assert_eq!(retry.delay, expected, "iteration {iteration}");
+        }
+        assert_eq!(retry.delay, max_delay);
+    }
+
+    #[tokio::test]
+    async fn test_failed_target_retries_are_throttled() {
+        let factory = MetricsFactory::default();
+        let metrics = factory.metrics("test-throttle").await;
+
+        let unused_port = portpicker::pick_unused_port().expect("No port available");
+        let mut pool = test_pool(format!("127.0.0.1:{}", unused_port), false);
+
+        pool.set_connection_count(2, &metrics).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let attempts_before =
+            get_metric_value(&factory, "connection_pool_new_connection_attempt").unwrap_or(0.0);
+
+        // Keep asking for connections like a real workload would. The target is
+        // down, so every attempt fails and the gate must slow the retries down.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            let conns = pool.get_connections(2, &metrics).await;
+            assert!(conns.is_empty());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        let attempts_after =
+            get_metric_value(&factory, "connection_pool_new_connection_attempt").unwrap_or(0.0);
+        let extra = attempts_after - attempts_before;
+        assert!(extra > 0.0, "the down target should still be probed");
+        assert!(
+            extra < 50.0,
+            "retries should be throttled, but {extra} attempts happened in 300ms"
+        );
+    }
+
     #[tokio::test]
     async fn test_pool_scale_up_and_metrics() {
         setup();
@@ -516,6 +845,65 @@ mod test {
         assert_eq!(conns.len(), 2);
         assert_eq!(pool.busy_connections, 2);
         assert_eq!(pool.connections.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_scale_down_during_in_flight_attempt_keeps_metrics_in_sync() {
+        setup();
+        let mock_server = MockServer::start_async().await;
+        let factory = MetricsFactory::default();
+        let metrics = factory.metrics("test-in-flight-scale-down").await;
+        let mut pool = test_pool(mock_server.address().to_string(), false);
+
+        // Simulate a batch that add_new_connection has already opened but that
+        // the pool has not ingested yet. These are the metrics it records at
+        // creation time.
+        let host = mock_server.address().to_string();
+        let keep_alive = ConnectionKeepAlive::default();
+        let mut conns = Vec::new();
+        for _ in 0..4 {
+            conns.push(open_connection(&host, keep_alive).await.unwrap());
+        }
+        metrics.pool_connection_attempt(4);
+        metrics.pool_connection_success(4);
+        metrics.pool_connection_idle(4.0);
+
+        // The batch is in flight while two more connections are requested.
+        pool.retry.in_flight = 4;
+        pool.retry.request(2);
+
+        // Scaling down must not cancel the in-flight batch, only queued work.
+        pool.set_connection_count(2, &metrics).await;
+        assert_eq!(pool.retry.in_flight, 4);
+        assert_eq!(pool.retry.pending, 0);
+
+        // Deliver the batch that was already being created and let the pool
+        // enforce the new target.
+        pool.new_connections_tx
+            .send(NewConnMsg::Attempt {
+                connections: conns,
+                failed: 0,
+                at: Instant::now(),
+            })
+            .unwrap();
+        let conns = pool.get_connections(0, &metrics).await;
+        assert!(conns.is_empty());
+
+        // Actual idle connections and the idle gauge must agree.
+        assert_eq!(pool.connections.len(), 2);
+        assert_eq!(pool.max_connection, 2);
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_idle"),
+            Some(pool.connections.len() as f64)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_dropped"),
+            Some(2.0)
+        );
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_new_connection_success"),
+            Some(4.0)
+        );
     }
 
     #[tokio::test]
@@ -650,6 +1038,56 @@ mod test {
         assert_eq!(
             get_metric_value(&factory, "connection_pool_new_connection_attempt"),
             Some(2.0)
+        );
+
+        // The dropped connection must disappear from the idle gauge, and the
+        // replacement must show up there instead.
+        let conns = pool.get_connections(0, &metrics).await;
+        assert!(conns.is_empty());
+        assert_eq!(pool.connections.len(), 1);
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_idle"),
+            Some(1.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_broken_connection_during_checkout_decrements_idle() {
+        setup();
+        let mock_server = MockServer::start_async().await;
+        let factory = MetricsFactory::default();
+        let metrics = factory.metrics("test-broken-idle").await;
+        let mut pool = test_pool(mock_server.address().to_string(), false);
+
+        pool.set_connection_count(1, &metrics).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut conns = pool.get_connections(1, &metrics).await;
+        assert_eq!(conns.len(), 1);
+        let conn = conns.pop().unwrap();
+
+        // Stop the hyper connection task so the next readiness check fails.
+        conn.join_handle.abort();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let return_pool = pool.get_return_pool();
+        QueuePool::return_connection(&return_pool, conn, &metrics).await;
+
+        // The next checkout finds it broken, discards it, and refills.
+        let conns = pool.get_connections(1, &metrics).await;
+        assert!(conns.is_empty(), "broken connection was handed out");
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_broken"),
+            Some(1.0)
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let conns = pool.get_connections(0, &metrics).await;
+        assert!(conns.is_empty());
+        assert_eq!(pool.connections.len(), 1);
+        assert_eq!(
+            get_metric_value(&factory, "connection_pool_connection_idle"),
+            Some(1.0)
         );
     }
 

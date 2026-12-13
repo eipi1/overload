@@ -46,6 +46,12 @@ impl SecondaryStats {
 const SECONDARY_STARTUP_DELAY: Duration = Duration::from_millis(200);
 const METRICS_SETTLE_DELAY: Duration = Duration::from_millis(1000);
 
+/// Upper bound on connection attempts per second across all secondaries while
+/// the target is down. The secondaries run with a 50 ms retry cap, so each pool
+/// probes at most ~20 times per second. The old immediate-refill behaviour
+/// retried every 2 ms and produced hundreds of attempts per second.
+const MAX_DOWN_ATTEMPTS_PER_SECOND: u64 = 80;
+
 // ---------------------------------------------------------------------------
 // TCP proxy – sits between secondaries and the target mock server.
 // A gate (AtomicBool) controls whether new connections are forwarded or refused.
@@ -101,12 +107,18 @@ impl TcpProxy {
     async fn start(target_port: u16) -> Self {
         let gate = Arc::new(AtomicBool::new(true));
         let counters = Arc::new(ProxyCounters::default());
-        let port = portpicker::pick_unused_port().expect("no free port for proxy");
+        // Bind before returning so the port is reserved for this proxy instead
+        // of being handed out to a secondary that starts afterwards. Port 0
+        // lets the OS pick a free port atomically, avoiding a pick/bind race.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("proxy bind failed");
+        let port = listener.local_addr().expect("proxy local address").port();
 
         let gate_clone = gate.clone();
         let counters_clone = counters.clone();
         tokio::spawn(async move {
-            let mut listener: Option<tokio::net::TcpListener> = None;
+            let mut listener: Option<tokio::net::TcpListener> = Some(listener);
             loop {
                 if !gate_clone.load(Ordering::SeqCst) {
                     // Dropping the listener makes new TCP connections fail with
@@ -116,11 +128,15 @@ impl TcpProxy {
                     continue;
                 }
                 if listener.is_none() {
-                    listener = Some(
-                        tokio::net::TcpListener::bind(("127.0.0.1", port))
-                            .await
-                            .expect("proxy bind failed"),
-                    );
+                    // Rebind after the outage. Retry instead of panicking in
+                    // case the port is briefly still in use.
+                    listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                        .await
+                        .ok();
+                    if listener.is_none() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
                 }
                 let Some(listener) = listener.as_ref() else {
                     continue;
@@ -239,6 +255,9 @@ fn spawn_secondary() -> (SecondaryHandle, u16) {
         .args(["--exact", "secondary_worker", "--ignored", "--nocapture"])
         .env("SECONDARY_PORT", port.to_string())
         .env("COUNT_FILE", &count_file)
+        // Keep retries frequent enough that a recovered target is picked up
+        // well within the recovery second that the outage tests assert on.
+        .env("POOL_CONNECTION_RETRY_MAX_DELAY", "50")
         .spawn()
         .expect("failed to spawn secondary child process");
 
@@ -1649,6 +1668,11 @@ async fn target_down_and_recovery() {
                     delta.attempt_total() > 0,
                     "second 3 should keep retrying while the target is down"
                 );
+                assert!(
+                    delta.attempt_total() < MAX_DOWN_ATTEMPTS_PER_SECOND,
+                    "second 3 retried {} times, retry storm is not throttled",
+                    delta.attempt_total()
+                );
                 assert_eq!(dropped, refill_connections, "second 3 dropped connections");
                 assert_eq!(broken, refill_connections, "second 3 broken connections");
                 assert_proxy_second(delta, 0, 0, 0);
@@ -1661,6 +1685,11 @@ async fn target_down_and_recovery() {
                 assert!(
                     delta.attempt_total() > 0,
                     "second 4 should keep retrying while the target is down"
+                );
+                assert!(
+                    delta.attempt_total() < MAX_DOWN_ATTEMPTS_PER_SECOND,
+                    "second 4 retried {} times, retry storm is not throttled",
+                    delta.attempt_total()
                 );
                 assert_eq!(dropped, no_connections, "second 4 dropped connections");
                 assert_eq!(broken, no_connections, "second 4 broken connections");
@@ -1782,8 +1811,8 @@ async fn target_down_and_recovery() {
     );
     assert_eq!(stats.pool_size, connections as f64, "pool size");
     assert_eq!(
-        stats.connections_idle, stats.connections_created as f64,
-        "all refilled connections should be idle after the job"
+        stats.connections_idle, connections as f64,
+        "all current connections should be idle after the job"
     );
     assert_eq!(stats.connections_busy, 0.0, "busy connections");
 }
@@ -1890,6 +1919,11 @@ async fn target_down_permanently() {
                     delta.attempt_total() > 0,
                     "second 3 should retry while the target is down"
                 );
+                assert!(
+                    delta.attempt_total() < MAX_DOWN_ATTEMPTS_PER_SECOND,
+                    "second 3 retried {} times, retry storm is not throttled",
+                    delta.attempt_total()
+                );
                 assert_eq!(dropped, initial_connections, "second 3 dropped connections");
                 assert_eq!(broken, initial_connections, "second 3 broken connections");
                 assert_proxy_second(delta, 0, 0, 0);
@@ -1914,6 +1948,12 @@ async fn target_down_permanently() {
                     delta.attempt_total() > 0,
                     "second {} should keep retrying while the target is down",
                     delta.second
+                );
+                assert!(
+                    delta.attempt_total() < MAX_DOWN_ATTEMPTS_PER_SECOND,
+                    "second {} retried {} times, retry storm is not throttled",
+                    delta.second,
+                    delta.attempt_total()
                 );
                 assert_eq!(
                     dropped, no_connections,
@@ -2131,6 +2171,12 @@ async fn target_intermittent() {
                     "second {} should retry while the target is down",
                     delta.second
                 );
+                assert!(
+                    delta.attempt_total() < MAX_DOWN_ATTEMPTS_PER_SECOND,
+                    "second {} retried {} times, retry storm is not throttled",
+                    delta.second,
+                    delta.attempt_total()
+                );
                 assert_eq!(
                     dropped, refill_connections,
                     "second {} dropped connections",
@@ -2256,8 +2302,8 @@ async fn target_intermittent() {
     );
     assert_eq!(stats.pool_size, connections as f64, "pool size");
     assert_eq!(
-        stats.connections_idle, stats.connections_created as f64,
-        "all refilled connections should be idle after the job"
+        stats.connections_idle, connections as f64,
+        "all current connections should be idle after the job"
     );
     assert_eq!(stats.connections_busy, 0.0, "busy connections");
 }
